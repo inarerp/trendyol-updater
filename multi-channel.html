@@ -133,7 +133,8 @@
       <button class="btn btn-outline btn-sm" data-view="products">حسب الصنف</button>
       <button class="btn btn-outline btn-sm" data-view="listings">حسب العرض</button>
       <button class="btn btn-outline btn-sm" data-view="noodoo">غير موجود في أودو</button>
-      <button class="btn btn-outline btn-sm" data-view="nomaster">غير موجود في الماستر</button>
+      <button class="btn btn-outline btn-sm" data-view="nomaster">عروض جديدة</button>
+      <button class="btn btn-outline btn-sm" data-view="noprice">ليها رصيد ومالهاش سعر</button>
       <button class="btn btn-outline btn-sm" data-view="lost">قطع لم تُوزَّع</button>
       <button class="btn btn-outline btn-sm" data-view="review">غير مؤكد الربط</button>
     </div>
@@ -157,6 +158,7 @@
       <button class="btn btn-success" onclick="exportShein()">⬇️ رفع شي إن (قالب تعديل المخزون)</button>
       <button class="btn btn-outline" onclick="exportReport()">📊 تقرير التوزيع الكامل</button>
       <button class="btn btn-outline" onclick="exportNoOdoo()">📋 غير موجود في أودو (للتجهيز)</button>
+      <button class="btn btn-outline" onclick="exportNoPrice()">💰 ليها رصيد ومالهاش سعر (للتسعير)</button>
       <button class="btn btn-primary" onclick="exportMaster()">🗂️ الماستر المحدّث (بالعروض الجديدة)</button>
     </div>
     <div class="info-box">ملفات الرفع تحتوي فقط العروض التي تغيرت كميتها. العروض في حالة مستبعدة أو Hold أو ربط غير مؤكد لا تُلمس — الأداة تعمل على الربط «مؤكد» فقط.</div>
@@ -476,12 +478,14 @@ async function buildData(W){
 
   // ---- مخزون المنصات الحالي: يحدّث الكمية والحالة والسعر، ويكشف العروض غير الموجودة في الماستر
   const stockLoaded = { T:false, C:false, S:false };
+  const priceKnown = { T:false, C:false, S:false };
   for (const ch of CH){
     for (const f of S.files['stock' + ch]){
       const rows = await readRows(f);
       const d = detect(rows, SPEC['stock' + ch]);
       if (!d) throw new Error(`ملف مخزون ${CH_NAME[ch]} ${f.name}: الأعمدة غير متوقعة — تأكد أنه ملف المخزون الصحيح للمنصة`);
       stockLoaded[ch] = true;
+      if (d.map.price !== undefined || d.map.sale !== undefined) priceKnown[ch] = true;
       const body = rows.slice(d.headerRow + 1);
       const fileIds = new Set(body.map(r => clean(cellOf(r, d, 'id')).toUpperCase()).filter(Boolean));
       for (const r of body){
@@ -506,6 +510,10 @@ async function buildData(W){
           const cands = [id, id.replace(/^(SSA|SA|SB)(?=\d)/i, ''), clean(cellOf(r, d, 'alt1')), clean(cellOf(r, d, 'alt2'))];
           for (const c of cands){ if (c && !isPackage(c) && odoo.has(norm(c))){ L.autoRef = c; L.autoSrc = c === id ? 'المعرّف = باركود أودو' : (c === cands[1] ? 'المعرّف بدون البادئة' : 'كود البائع في ملف المنصة'); break; } }
           L.brand = clean(cellOf(r, d, 'brand')); L.skc = clean(cellOf(r, d, 'skc')); L.spu = clean(cellOf(r, d, 'spu'));
+          // ✅ [v4.2] العرض الجديد يتضاف للماستر وتسري عليه نفس قواعد أي عرض قديم:
+          // لو اتربط بأودو يدخل التوزيع (قطعة واحدة لحد مراجعة عدد القطع)، ولو مش مربوط يتصفّر «بدون باركود أودو»
+          L.isNew = true; L.inMaster = true;
+          if (L.autoRef){ L.ref = L.autoRef; L.comps = refComps(L.autoRef, 1); L.conf = 'مؤكد'; }
           listings.push(L); byKey.set(key, L); addNorm(ch, L);
         }
         L._seen = true;
@@ -586,18 +594,18 @@ async function buildData(W){
 
   if (CH.some(ch => !stockLoaded[ch] && masterChannels.has(ch)))
     W.push('المنصات المقفولة لا تأخذ نصيباً ولا يُصدَّر لها ملف. طلباتها المرفوعة تُخصم من الرصيد لأنها طلبات حقيقية.');
-  return { odoo, listings, pend, pendRes, hist, histRes, cutoff, stockLoaded, stockOnlyOdoo, masterSheets, masterFileName: (S.files.master[0] || {}).name || 'Master.xlsx' };
+  return { odoo, listings, pend, pendRes, hist, histRes, cutoff, stockLoaded, priceKnown, stockOnlyOdoo, masterSheets, masterFileName: (S.files.master[0] || {}).name || 'Master.xlsx' };
 }
 
 function showReadSummary(W){
   const D = S.data;
-  const cnt = ch => D.listings.filter(l => l.ch === ch && l.inMaster).length;
-  const notM = ch => D.listings.filter(l => l.ch === ch && !l.inMaster).length;
-  const parts = CH.map(ch => `${CH_NAME[ch]}: ${cnt(ch).toLocaleString()} عرض${notM(ch) ? ` (+${notM(ch)} غير موجود في الماستر)` : ''}${D.stockLoaded[ch] ? ' ✅' : ' — ⛔ مقفولة (بدون ملف مخزون)'}`);
+  const cnt = ch => D.listings.filter(l => l.ch === ch && l.inMaster && !l.isNew).length;
+  const notM = ch => D.listings.filter(l => l.ch === ch && l.isNew).length;
+  const parts = CH.map(ch => `${CH_NAME[ch]}: ${cnt(ch).toLocaleString()} عرض${notM(ch) ? ` (+${notM(ch)} جديد اتضاف للماستر)` : ''}${D.stockLoaded[ch] ? ' ✅' : ' — ⛔ مقفولة (بدون ملف مخزون)'}`);
   document.getElementById('read-summary').innerHTML =
     `📖 أودو: ${D.odoo.size.toLocaleString()} صنف | ${parts.join(' | ')}<br>` +
     `الطلبات المخصومة: ${D.pendRes.lines ? D.pendRes.lines + ' سطر' : 'لا يوجد'}${D.pendRes.skipped ? ` (تجاهل ${D.pendRes.skipped} ملغي/مرتجع)` : ''} | ` +
-    `⏱️ القراءة ${(D.readMs/1000).toFixed(1)} ثانية | عروض جديدة مش في الماستر: ${D.listings.filter(l=>!l.inMaster).length.toLocaleString()} (اتربط منها تلقائياً ${D.listings.filter(l=>!l.inMaster&&l.autoRef).length.toLocaleString()} — هتلاقيهم في «الماستر المحدّث»)<br>` +
+    `⏱️ القراءة ${(D.readMs/1000).toFixed(1)} ثانية | عروض جديدة اتضافت للماستر: ${D.listings.filter(l=>l.isNew).length.toLocaleString()} (اتربط منها بأودو ${D.listings.filter(l=>l.isNew&&l.autoRef).length.toLocaleString()} ودخلت التوزيع زي أي عرض — والباقي بيتصفّر «بدون باركود أودو». هتلاقيهم في «الماستر المحدّث»)<br>` +
     `المبيعات التاريخية: ${D.hist.size ? `${D.hist.size.toLocaleString()} صنف من ${D.cutoff} (${D.histRes.lines.toLocaleString()} سطر${D.histRes.old ? `، تجاهل ${D.histRes.old.toLocaleString()} أقدم` : ''})` : 'لا يوجد — التقسيم بالتساوي'}`;
   const rv = D.listings.filter(l => D.stockLoaded[l.ch] && l.inMaster && l.onChannel && isReview(l) && l.cur > 0);
   if (rv.length) W.push(`${rv.length} عرض ربطه غير مؤكد ومعروض عليه ${rv.reduce((a, l) => a + l.cur, 0).toLocaleString()} وحدة — لا يُلمس ولا يُحجز له رصيد. أكّد ربطه في الماستر لتشمله الأداة (عرض «غير مؤكد الربط»)`);
@@ -747,7 +755,7 @@ function compute(){
     else if (isReview(L)){ L.decision = 'keep'; L.why = 'ربط غير مؤكد'; }
     else if (!L.statusOn){ L.decision = 'keep'; L.why = 'حالة مستبعدة'; }
     else if (L.managerStop){ L.decision = 'zero'; L.why = 'إيقاف مدير الحساب'; }
-    else if (!L.hasOdoo){ L.decision = 'zero'; L.why = !L.ref ? 'بدون باركود أودو' : (D.stockOnlyOdoo ? 'رصيد صفر أو غير معرّف' : 'غير موجود في أودو'); }
+    else if (!L.hasOdoo){ L.decision = 'zero'; L.why = !L.ref ? (L.isNew ? 'عرض جديد — مش مربوط بأودو' : 'بدون باركود أودو') : (D.stockOnlyOdoo ? 'رصيد صفر أو غير معرّف' : 'غير موجود في أودو'); }
     else { L.decision = 'alloc'; L.why = ''; }
     L.newQty = L.decision === 'keep' ? L.cur : 0;
   });
@@ -817,7 +825,8 @@ function renderStats(){
   const noOdoo = D.listings.filter(l => D.stockLoaded[l.ch] && l.inMaster && !l.hasOdoo).length;
   const lost = D.products.reduce((a, p) => a + p.lost, 0);
   html += box(noOdoo.toLocaleString(), 'عروض غير موجودة في أودو', '#b91c1c');
-  html += box(D.listings.filter(l => !l.inMaster).length.toLocaleString(), 'غير موجود في الماستر', '#b45309');
+  html += box(D.listings.filter(l => l.isNew).length.toLocaleString(), 'عروض جديدة (اتضافت للماستر)', '#b45309');
+  html += box(noPriceListings().length.toLocaleString(), 'ليها رصيد في أودو ومالهاش سعر', '#be185d');
   html += box(lost.toLocaleString(), 'قطع لم تُوزَّع (باكت)', '#64748b');
   document.getElementById('stats').innerHTML = html;
 }
@@ -836,7 +845,8 @@ function filteredListings(view){
   const q = lower(document.getElementById('flt-search').value);
   let ls = S.data.listings;
   if (view === 'noodoo') ls = ls.filter(l => l.inMaster && !l.hasOdoo && (!S.data.stockOnlyOdoo || !l.ref));
-  else if (view === 'nomaster') ls = ls.filter(l => !l.inMaster);
+  else if (view === 'nomaster') ls = ls.filter(l => l.isNew);
+  else if (view === 'noprice') ls = noPriceListings();
   else if (view === 'review') ls = ls.filter(l => l.inMaster && isReview(l));
   else ls = ls.filter(l => l.inMaster);
   return ls.filter(l => (!ch || l.ch === ch) && (!dec || l.decision === dec) && (!stv || l.status === stv) && (!onlyCh || l.changed) &&
@@ -974,9 +984,36 @@ function exportReport(){
     'نصيب ترينديول': p.sh.T, 'نصيب كارفور': p.sh.C, 'نصيب شي إن': p.sh.S, 'لم يُوزَّع': p.lost, 'القاعدة': p.rule }));
   const wsP = XLSX.utils.json_to_sheet(prod); textCols(wsP, [0], 1); XLSX.utils.book_append_sheet(wb, wsP, 'حسب الصنف');
   const wsL = XLSX.utils.json_to_sheet(listingRows(D.listings.filter(l => l.inMaster))); textCols(wsL, [1, 2], 1); XLSX.utils.book_append_sheet(wb, wsL, 'حسب العرض');
-  const wsN = XLSX.utils.json_to_sheet(listingRows(D.listings.filter(l => !l.inMaster))); textCols(wsN, [1], 1); XLSX.utils.book_append_sheet(wb, wsN, 'غير موجود في الماستر');
+  const wsN = XLSX.utils.json_to_sheet(listingRows(D.listings.filter(l => l.isNew))); textCols(wsN, [1, 2], 1); XLSX.utils.book_append_sheet(wb, wsN, 'عروض جديدة');
+  const wsP2 = XLSX.utils.json_to_sheet(noPriceRows(noPriceListings())); textCols(wsP2, [1, 2], 1); XLSX.utils.book_append_sheet(wb, wsP2, 'ليها رصيد ومالهاش سعر');
   const wsR = XLSX.utils.json_to_sheet(listingRows(D.listings.filter(l => l.inMaster && isReview(l)))); textCols(wsR, [1, 2], 1); XLSX.utils.book_append_sheet(wb, wsR, 'غير مؤكد الربط');
   XLSX.writeFile(wb, `توزيع_المنصات_${today()}.xlsx`);
+}
+// ✅ [v4.2] عروض مربوطة بأودو والصنف ليه رصيد متاح، بس العرض مالوش سعر على المنصة — فمش بيدخل التوزيع أو مش بيترفع
+const hasPrice = l => l.ch === 'T' ? (l.sale > 0 || l.price > 0) : l.price > 0;
+function availOf(l){
+  const D = S.data;
+  return Math.min(...l.comps.map(c => { const od = D.odoo.get(c.bc); return Math.floor(Math.max(0, (od ? od.qty : 0) - (D.pend.get(c.bc) || 0)) / c.qty); }));
+}
+function noPriceListings(){
+  const D = S.data; if (!D) return [];
+  return D.listings.filter(l => D.stockLoaded[l.ch] && D.priceKnown[l.ch] && l.inMaster && l.onChannel && l.comps.length && !isReview(l) &&
+    !hasPrice(l) && l.comps.every(c => D.odoo.has(c.bc)) && availOf(l) > 0);
+}
+function noPriceRows(ls){
+  return ls.map(l => ({ 'المنصة': CH_NAME[l.ch], 'المعرّف': l.id, 'Barcode odoo': l.ref, 'الاسم': l.name || (S.data.odoo.get(l.comps[0].bc) || {}).name || '',
+    'الحالة': l.status, 'عدد القطع': l.comps.map(c => c.qty).join('+'), 'متاح في أودو (بعد الطلبات) بعدد العروض': availOf(l),
+    'الكمية الحالية على المنصة': l.cur, 'القرار في التوزيع': DEC_TXT[l.decision], 'السبب': l.why || (l.ch === 'C' ? 'هيتستبعد من ملف الرفع لأن السعر إجباري' : ''), 'عرض جديد': l.isNew ? 'نعم' : '' }));
+}
+function exportNoPrice(){
+  if (!S.data) return;
+  const miss = CH.filter(ch => S.data.stockLoaded[ch] && !S.data.priceKnown[ch]).map(ch => CH_NAME[ch]);
+  const ls = noPriceListings();
+  if (!ls.length) return alert('مفيش عروض ليها رصيد في أودو ومالهاش سعر' + (miss.length ? `\n(ملف ${miss.join('، ')} مفيهوش عمود سعر — مش متراجع)` : ''));
+  const ws = XLSX.utils.json_to_sheet(noPriceRows(ls)); textCols(ws, [1, 2], 1);
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'ليها رصيد ومالهاش سعر');
+  XLSX.writeFile(wb, `ليها_رصيد_ومالهاش_سعر_${today()}.xlsx`);
+  if (miss.length) alert(`ملحوظة: ملف ${miss.join('، ')} مفيهوش عمود سعر، فعروضه مش في التقرير.`);
 }
 function exportNoOdoo(){
   const ls = filteredListings('noodoo');
@@ -1021,7 +1058,7 @@ function exportMaster(){
     // إضافة العروض الجديدة مرة واحدة لكل منصة (في أول شيت ليها)
     if (!doneCh.has(sh.ch)){
       doneCh.add(sh.ch);
-      D.listings.filter(L => L.ch === sh.ch && !L.inMaster).forEach(L => {
+      D.listings.filter(L => L.ch === sh.ch && L.isNew).forEach(L => {
         const r = new Array(hdr.length).fill('');
         r[cId] = L.id; r[cOdoo] = L.autoRef || ''; r[cPcs] = 1;
         if (cName >= 0) r[cName] = L.name; if (cStatus >= 0) r[cStatus] = L.status; if (cStock >= 0) r[cStock] = L.cur;
