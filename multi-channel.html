@@ -80,7 +80,7 @@
     <div class="grid-files">
       <div></div><div class="colh">المخزون الحالي على المنصة — رفعه يفعّل المنصة في التوزيع</div><div class="colh">الطلبات غير المخصومة من أودو (اختياري)</div><div class="colh"></div>
       <div class="lbl"><span class="badge b-T">ترينديول</span></div>
-      <div class="dropzone" data-slot="stockT"><span>تصدير منتجات ترينديول</span><span class="opt">بدونه المنصة مقفولة ولا تدخل التوزيع</span><div class="fn"></div></div>
+      <div class="dropzone" data-slot="stockT" data-multi="1"><span>ترينديول: products + Stock & Price (الملفين مع بعض)</span><span class="opt">الشكل القديم (ملف واحد فيه Stock) لسه شغال — بدونهم المنصة مقفولة</span><div class="fn"></div></div>
       <div class="dropzone" data-slot="ordersT" data-multi="1"><span>طلبات ترينديول</span><div class="fn"></div></div><div></div>
       <div class="lbl"><span class="badge b-C">كارفور</span></div>
       <div class="dropzone" data-slot="stockC"><span>Inventory Data كارفور</span><span class="opt">بدونه المنصة مقفولة ولا تدخل التوزيع</span><div class="fn"></div></div>
@@ -312,6 +312,9 @@ const SPEC = {
     S: { id:{a:['sku شي إن','shein-sku','shein sku','sku'],r:1}, name:{a:['اسم المنتج']}, stock:{a:['المخزون الحالي شي إن','المخزون الحالي']}, status:{a:['حالة الإعلان'],p:['حالة الإعلان']} }
   },
   stockT: { id:{a:['barcode'],r:1}, stock:{a:['stock'],r:1}, name:{a:['product name']}, status:{a:['status']}, desc:{a:['status description']}, price:{a:['original (list) price']}, sale:{a:['trendyol sale price (including vat)','trendyol sale price (vat included)']}, alt1:{a:['supplier stock code']}, brand:{a:['brand']} },
+  // ✅ [v4.3] ترينديول قسّمت التصدير لملفين: products (المعلومات والحالة) و Stock & Price (المخزون والسعر)
+  stockTinfo: { id:{a:['barcode'],r:1}, status:{a:['status'],r:1}, desc:{a:['status description']}, name:{a:['product name']}, alt1:{a:['supplier stock code']}, brand:{a:['brand']} },
+  stockTsp: { id:{a:['barcode'],r:1}, stock:{a:['product stock quantity'],r:1}, name:{a:['product name']}, code:{a:['stock code']}, price:{a:['original (list) price']}, sale:{a:['trendyol sale price (vat included)','trendyol sale price (including vat)']} },
   stockC: { id:{a:['offer sku'],r:1}, stock:{a:['total qty','quantity'],r:1}, price:{a:['price (sar)','price']}, status:{a:['status']}, name:{a:['product name (ar)','product name (en)']},
             disc:{a:['discount price (sar)','discount price']}, ds:{a:['discount start date']}, de:{a:['discount end date']} },
   stockS: { id:{a:['sku'],r:1}, stock:{a:['المخزون الحالي'],r:1}, status:{a:[],p:['حالة الإعلان']}, name:{a:['اسم المنتج الافتراضي(en)']}, alt1:{a:['بائعsku']}, alt2:{a:['رقم الصنف']}, skc:{a:['skc']}, spu:{a:['spu']} },
@@ -479,22 +482,61 @@ async function buildData(W){
   // ---- مخزون المنصات الحالي: يحدّث الكمية والحالة والسعر، ويكشف العروض غير الموجودة في الماستر
   const stockLoaded = { T:false, C:false, S:false };
   const priceKnown = { T:false, C:false, S:false };
-  for (const ch of CH){
-    for (const f of S.files['stock' + ch]){
+  // ✅ [v4.3] كل ملفات المنصة بتتحول لسجلات موحّدة؛ ترينديول بتتدمج من ملفين (products + Stock & Price) بالباركود
+  const REC_KEYS = ['id','stock','status','desc','name','alt1','alt2','brand','skc','spu','price','sale','code','disc','ds','de'];
+  const toRec = (r, d) => { const o = { _has:{} }; REC_KEYS.forEach(k => { if (d.map[k] !== undefined){ o[k] = cellOf(r, d, k); o._has[k] = true; } }); return o; };
+  async function channelRecords(ch){
+    const out = []; let hasStock = false, hasPrice = false;
+    if (ch !== 'T'){
+      for (const f of S.files['stock' + ch]){
+        const rows = await readRows(f);
+        const d = detect(rows, SPEC['stock' + ch]);
+        if (!d) throw new Error(`ملف مخزون ${CH_NAME[ch]} ${f.name}: الأعمدة غير متوقعة — تأكد أنه ملف المخزون الصحيح للمنصة`);
+        hasStock = true; if (d.map.price !== undefined || d.map.sale !== undefined) hasPrice = true;
+        rows.slice(d.headerRow + 1).forEach(r => out.push(toRec(r, d)));
+      }
+      return { recs: out, hasStock, hasPrice };
+    }
+    const byId = new Map(); const order = []; let nInfo = 0, nSP = 0, nOld = 0;
+    const merge = (rec) => {
+      const id = clean(rec.id); if (!id) return;
+      const k = id.toUpperCase(); let ex = byId.get(k);
+      if (!ex){ ex = { _has:{} }; byId.set(k, ex); order.push(ex); }
+      for (const key in rec._has){ if (!ex._has[key] || isBlank(ex[key])){ ex[key] = rec[key]; ex._has[key] = true; } }
+    };
+    for (const f of S.files.stockT){
       const rows = await readRows(f);
-      const d = detect(rows, SPEC['stock' + ch]);
-      if (!d) throw new Error(`ملف مخزون ${CH_NAME[ch]} ${f.name}: الأعمدة غير متوقعة — تأكد أنه ملف المخزون الصحيح للمنصة`);
+      let d;
+      if ((d = detect(rows, SPEC.stockTsp))){ nSP++; hasStock = true; if (d.map.price !== undefined || d.map.sale !== undefined) hasPrice = true; }
+      else if ((d = detect(rows, SPEC.stockT))){ nOld++; hasStock = true; if (d.map.price !== undefined || d.map.sale !== undefined) hasPrice = true; }
+      else if ((d = detect(rows, SPEC.stockTinfo))){ nInfo++; }
+      else throw new Error(`ملف ترينديول ${f.name}: الأعمدة غير متوقعة — ارفع ملف products وملف Stock & Price من ترينديول`);
+      rows.slice(d.headerRow + 1).forEach(r => merge(toRec(r, d)));
+    }
+    if (nSP && !nInfo && !nOld) throw new Error('ترينديول: اترفع ملف Stock & Price بس — ارفع معاه ملف products (فيه حالة العروض: المحظور والمؤرشف) عشان التوزيع ما يحطش مخزون على عروض موقوفة');
+    if (nInfo && !nSP && !nOld) throw new Error('ترينديول: اترفع ملف products بس — ارفع معاه ملف Stock & Price (فيه المخزون والسعر)');
+    // عرض في ملف المعلومات ومش في Stock & Price (زي المؤرشف): مخزونه صفر
+    order.forEach(o => { if (!o._has.stock){ o.stock = 0; o._has.stock = true; } });
+    if (nSP) W.push(`ترينديول: اتقرا ${nInfo} ملف products و ${nSP} ملف Stock & Price واتدمجوا بالباركود (${order.length.toLocaleString()} عرض)`);
+    return { recs: order, hasStock, hasPrice };
+  }
+  for (const ch of CH){
+    if (!S.files['stock' + ch].length) continue;
+    {
+      const { recs, hasStock, hasPrice } = await channelRecords(ch);
+      if (!hasStock) continue;
       stockLoaded[ch] = true;
-      if (d.map.price !== undefined || d.map.sale !== undefined) priceKnown[ch] = true;
-      const body = rows.slice(d.headerRow + 1);
-      const fileIds = new Set(body.map(r => clean(cellOf(r, d, 'id')).toUpperCase()).filter(Boolean));
+      if (hasPrice) priceKnown[ch] = true;
+      const d = { map: {} }; const cellR = (r, k) => r[k] === undefined ? '' : r[k];
+      const body = recs;
+      const fileIds = new Set(body.map(r => clean(r.id).toUpperCase()).filter(Boolean));
       for (const r of body){
-        const id = clean(cellOf(r, d, 'id')); if (!id) continue;
+        const id = clean(r.id); if (!id) continue;
         const key = ch + '|' + id.toUpperCase();
-        let st = clean(cellOf(r, d, 'status'));
+        let st = clean(r.status);
         // ✅ عمود Status في ملف ترينديول فيه الحالة المختصرة؛ Status Description شرح طويل يُستخدم فقط لو Status فاضي أو عام
         if (ch === 'T'){
-          const desc = clean(cellOf(r, d, 'desc'));
+          const desc = clean(cellR(r, 'desc'));
           if (['active','on sale'].includes(lower(st))) st = '';
           else if ((!st || ['disabled','passive','inactive'].includes(lower(st))) && desc) st = desc;
         }
@@ -507,9 +549,9 @@ async function buildData(W){
         if (!L){
           L = { ch, id, nid: norm(id), inMaster:false, onChannel:true, ref:'', comps:[], hold:false, amRaw:'', managerStop:false, supplier:'', conf:'', name:'', status:'', cur:0, price:0, sale:0 };
           // ✅ ربط تلقائي مقترح للعرض الجديد (للماستر المحدّث): المعرّف نفسه، أو بدون SA/SSA/SB، أو Supplier Stock Code / بائعSKU / رقم الصنف
-          const cands = [id, id.replace(/^(SSA|SA|SB)(?=\d)/i, ''), clean(cellOf(r, d, 'alt1')), clean(cellOf(r, d, 'alt2'))];
+          const cands = [id, id.replace(/^(SSA|SA|SB)(?=\d)/i, ''), clean(cellR(r, 'alt1')), clean(cellR(r, 'alt2'))];
           for (const c of cands){ if (c && !isPackage(c) && odoo.has(norm(c))){ L.autoRef = c; L.autoSrc = c === id ? 'المعرّف = باركود أودو' : (c === cands[1] ? 'المعرّف بدون البادئة' : 'كود البائع في ملف المنصة'); break; } }
-          L.brand = clean(cellOf(r, d, 'brand')); L.skc = clean(cellOf(r, d, 'skc')); L.spu = clean(cellOf(r, d, 'spu'));
+          L.brand = clean(cellR(r, 'brand')); L.skc = clean(cellR(r, 'skc')); L.spu = clean(cellR(r, 'spu'));
           // ✅ [v4.2] العرض الجديد يتضاف للماستر وتسري عليه نفس قواعد أي عرض قديم:
           // لو اتربط بأودو يدخل التوزيع (قطعة واحدة لحد مراجعة عدد القطع)، ولو مش مربوط يتصفّر «بدون باركود أودو»
           L.isNew = true; L.inMaster = true;
@@ -517,13 +559,14 @@ async function buildData(W){
           listings.push(L); byKey.set(key, L); addNorm(ch, L);
         }
         L._seen = true;
-        L.cur = toInt(cellOf(r, d, 'stock'));
+        L.cur = toInt(cellR(r, 'stock'));
         L.status = st;
-        if (d.map.price !== undefined) L.price = toNum(cellOf(r, d, 'price'));
-        if (d.map.sale !== undefined) L.sale = toNum(cellOf(r, d, 'sale'));
-        if (!L.name) L.name = clean(cellOf(r, d, 'name'));
+        if (r._has.price) L.price = toNum(cellR(r, 'price'));
+        if (r._has.sale) L.sale = toNum(cellR(r, 'sale'));
+        if (r._has.code) L.code = clean(cellR(r, 'code'));
+        if (!L.name) L.name = clean(cellR(r, 'name'));
         // ✅ [H1] الخصم الحالي في كارفور يُعاد إرساله كما هو
-        if (ch === 'C'){ L.disc = cellOf(r, d, 'disc'); L.ds = cellOf(r, d, 'ds'); L.de = cellOf(r, d, 'de'); }
+        if (ch === 'C'){ L.disc = cellR(r, 'disc'); L.ds = cellR(r, 'ds'); L.de = cellR(r, 'de'); }
       }
       // عرض في الماستر غير موجود في ملف المنصة = غير مرفوع عليها
       listings.forEach(L => { if (L.ch === ch && L.inMaster && !L._seen) L.onChannel = false; });
@@ -901,13 +944,14 @@ function exportTrendyol(){
   const ls = changedOf('T');
   if (!ls) return;
   if (!ls.length) return alert('لا توجد تغييرات لترينديول');
-  const cols = ['Barcode','Original (List) Price','Trendyol Sale Price (VAT included)','Product Stock Quantity'];
-  const aoa = [['Product Information','Fields to Update','',''], ['Required','Optional','',''], cols];
-  ls.forEach(l => aoa.push([l.id, l.price || '', l.sale || '', l.newQty]));
+  // ✅ [v4.3] نفس شكل ملف Stock & Price الجديد من ترينديول
+  const cols = ['Barcode','Product Name','Stock Code','Original (List) Price','Trendyol Sale Price (VAT included)','Product Stock Quantity'];
+  const aoa = [['Product Information','','','Fields to Update','',''], ['Required','Non-Editable','Non-Editable','Optional','Optional','Optional'], cols];
+  ls.forEach(l => aoa.push([l.id, l.name || '', l.code || '', l.price || '', l.sale || '', l.newQty]));
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!merges'] = [{ s:{r:0,c:1}, e:{r:0,c:3} }, { s:{r:1,c:1}, e:{r:1,c:3} }];
-  textCols(ws, [0], 3);
-  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Trendyol');
+  ws['!merges'] = [{ s:{r:0,c:0}, e:{r:0,c:2} }, { s:{r:0,c:3}, e:{r:0,c:5} }];
+  textCols(ws, [0, 2], 3);
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Stock & Price');
   XLSX.writeFile(wb, `Trendyol_Stock_${today()}.xlsx`);
 }
 
